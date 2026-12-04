@@ -1,7 +1,3 @@
-"""Program in active development, subject to change as imrpovements are made
-and features are added.
-"""
-
 """An open-ended personal wiki built with Drafter for CISC106.
 
 Run this single file with Python 3.10+ and Drafter 2.2.1 installed.
@@ -11,11 +7,14 @@ AI assistance: ChatGPT helped design, implement, and test this prototype.
 Upload the complete conversation separately, as the course requires.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import base64
+import io
 import json
 from drafter import (
     Argument, Button, CheckBox, Div, Header, Label, Link, Page,
-    SelectBox, Span, TextArea, TextBox, hide_debug_information,
+    SelectBox, Span, TextArea, TextBox, Download, FileUpload, HtmlTag, Image,
+    hide_debug_information,
     route, set_site_information, set_website_title, start_server,
 )
 
@@ -29,6 +28,16 @@ class WikiArticle:
     description: str
     category: str
     visits: int
+    image_id: int = 0
+
+
+@dataclass
+class WikiImage:
+    """Store a reusable image as portable base64 text rather than a disk path."""
+
+    image_id: int
+    name: str
+    data_url: str
 
 
 @dataclass
@@ -42,6 +51,10 @@ class State:
     message: str
     wiki_title: str
     next_id: int
+    # default_factory gives each State its own independent list; old constructors
+    # and old backups remain usable when these optional features are absent.
+    images: list[WikiImage] = field(default_factory=list)
+    theme: str = "Light"
 
 
 def initial_state() -> State:
@@ -174,17 +187,17 @@ def screen(state: State, title: str, body: list) -> Page:
         Header(state.wiki_title),
         Span([Link("Home", index), " | ", Link("Create a term", new_article),
               " | ", Link("Settings", settings), " | ",
-              Link("Backup", backup), " | ", Link("Help", help_page)]),
+              Link("Backup", backup), " | ", Link("Images", image_library),
+              " | ", Link("Help", help_page)]),
         Div([
-            form_field("Search terms and definitions", "query",
-                       TextBox("query", state.search_query,
-                               style="width: 100%; box-sizing: border-box;")),
-            form_field("Filter search by category", "category",
-                       SelectBox("category", category_options(state),
-                                 state.selected_category),
-                       "This filter searches existing terms; it does not set a new term's category."),
+            Div([Label("Search", "query"), TextBox("query", state.search_query,
+                 placeholder="Terms or definitions", style="width: 100%; box-sizing: border-box;")],
+                style="flex: 1 1 180px;"),
+            Div([Label("Category filter", "category"),
+                 SelectBox("category", category_options(state), state.selected_category)]),
             Button("Search", search_wiki),
-        ], style="padding: 1rem 0;"),
+        ], style="display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: end; padding: 0.6rem 0;"),
+        Div("", id="navigation-feedback", role="status", aria_live="polite"),
         Header(title, level=2),
     ]
     if state.message != "":
@@ -197,10 +210,10 @@ def screen(state: State, title: str, body: list) -> Page:
             content.append(item)
     content.append(Div("Session only: use Backup before reloading or closing.",
                        style="margin-top: 2rem; color: #525866;"))
-    return Page(state, [Div(content, style=(
+    return Page(state, [Div(content, id="wiki-shell", style=(
         "max-width: 900px; margin: auto; padding: 1.5rem; "
         "font-family: system-ui, sans-serif; line-height: 1.6; "
-        "overflow-wrap: anywhere;"))])
+        "overflow-wrap: anywhere;"))], css=theme_css(state.theme), js=BROWSER_ACTIONS)
 
 
 def article_list(articles: list[WikiArticle]) -> list:
@@ -282,6 +295,10 @@ def article_page(state: State, article: WikiArticle) -> Page:
     for paragraph in article.description.split("\n"):
         body.append(Div(linked_paragraph(state, paragraph),
                         style="white-space: normal; margin: 0; min-height: 1.6em;"))
+    picture = find_image(state, article.image_id)
+    if picture is not None:
+        body.append(Div(Image(picture.data_url, alt=picture.name,
+                             style="max-width: 100%; max-height: 480px; object-fit: contain;")))
     body.extend([
         Button("Edit term", edit_article,
                Argument("article_id", article.article_id)),
@@ -304,13 +321,13 @@ def show_category(state: State, category: str) -> Page:
 
 
 def editor_page(state: State, article_id: int, title: str,
-                description: str, category: str) -> Page:
+                description: str, category: str, image_choice: str = "No image") -> Page:
     """Build a populated editor, also used to preserve invalid submissions."""
     heading = "Create a term"
     if article_id != 0:
         heading = "Edit term"
     return screen(state, heading, [
-        Div("Fill in the three fields below, then click Save term."),
+        Div("Fill in the fields below, then click Save term."),
         form_field("1. Term title (required)", "title",
                    TextBox("title", title, placeholder="Example: Study group",
                            style="width: 100%; box-sizing: border-box;"),
@@ -327,6 +344,10 @@ def editor_page(state: State, article_id: int, title: str,
                    "A group for organizing terms, such as People, Memories, or Study notes. "
                    "Type an existing category name to reuse it, or a new name to create one. "
                    "Leave blank for Uncategorized."),
+        form_field("4. Image (optional)", "image_choice",
+                   SelectBox("image_choice", image_options(state), image_choice),
+                   "Upload images on the Images tab before editing a term, then choose one here. "
+                   "Choose No image to remove the picture from this page."),
         Button("Save term", save_article, Argument("article_id", article_id)),
         Link("Cancel", index),
     ])
@@ -349,18 +370,21 @@ def edit_article(state: State, article_id: int) -> Page:
     state.current_article_id = article_id
     state.message = ""
     return editor_page(state, article_id, article.title,
-                       article.description, article.category)
+                       article.description, article.category, image_label(state, article.image_id))
 
 
 @route
 def save_article(state: State, title: str, description: str,
-                 article_category: str, article_id: int) -> Page:
+                 article_category: str, article_id: int, image_choice: str = "No image") -> Page:
     """Validate a new or edited term and update references on title changes."""
     title = title.strip()
     category = article_category.strip() or "Uncategorized"
     duplicate = find_title(state, title)
+    chosen_image = image_id_from_choice(state, image_choice)
     state.message = ""
-    if not title or not description.strip():
+    if chosen_image == -1:
+        state.message = "That image is not available. Choose an image from the list."
+    elif not title or not description.strip():
         state.message = "A title and definition are required."
     elif "[" in title or "]" in title or "\n" in title or "\r" in title:
         state.message = "Titles cannot contain square brackets or line breaks."
@@ -369,7 +393,8 @@ def save_article(state: State, title: str, description: str,
     elif duplicate is not None and duplicate.article_id != article_id:
         state.message = "That title already exists. Edit its page or choose another."
     if state.message:
-        return editor_page(state, article_id, title, description, article_category)
+        return editor_page(state, article_id, title, description, article_category,
+                           image_choice if chosen_image != -1 else "No image")
     article = find_article(state, article_id)
     if article_id == 0:
         article = WikiArticle(state.next_id, title, description, category, 0)
@@ -385,6 +410,7 @@ def save_article(state: State, title: str, description: str,
         article.category = category
         for other in state.articles:
             other.description = rename_references(other.description, old_title, title)
+    article.image_id = chosen_image
     state.current_article_id = article.article_id
     if state.selected_category not in category_options(state):
         state.selected_category = "All categories"
@@ -439,6 +465,9 @@ def settings(state: State, keep_message: bool = False) -> Page:
                    TextBox("wiki_name", state.wiki_title,
                            style="width: 100%; box-sizing: border-box;")),
         Button("Save name", save_settings),
+        form_field("Website theme", "theme_name",
+                   SelectBox("theme_name", ["Light", "Dark", "Sepia"], state.theme)),
+        Button("Apply theme", apply_theme),
     ])
 
 
@@ -465,9 +494,15 @@ def backup_text(state: State) -> str:
     for article in state.articles:
         articles.append({"article_id": article.article_id, "title": article.title,
                          "description": article.description,
-                         "category": article.category, "visits": article.visits})
-    return json.dumps({"version": 1, "wiki_title": state.wiki_title,
-                       "articles": articles}, indent=2, ensure_ascii=True)
+                         "category": article.category, "visits": article.visits,
+                         "image_id": article.image_id})
+    images = []
+    for picture in state.images:
+        images.append({"image_id": picture.image_id, "name": picture.name,
+                       "data_url": picture.data_url})
+    return json.dumps({"version": 2, "wiki_title": state.wiki_title,
+                       "articles": articles, "images": images,
+                       "theme": state.theme}, indent=2, ensure_ascii=True)
 
 
 @route
@@ -476,8 +511,11 @@ def backup(state: State, keep_message: bool = False) -> Page:
     if not keep_message:
         state.message = ""
     return screen(state, "Backup and restore", [
-        "Copy ALL of the backup text below into a text file on your computer. "
-        "Keep it before closing, refreshing, or redeploying this site.",
+        "Download a backup file or copy all the text. Backups include your terms, images, and theme.",
+        Download("Download backup file", "wiki_backup.json",
+                 backup_text(state).encode("utf-8"), content_type="application/json"),
+        HtmlTag("button", "Copy all backup text", type="button", id="copy-backup"),
+        Div("", id="copy-feedback", role="status", aria_live="polite"),
         form_field("Current wiki backup - copy all of this text", "export_text",
                    TextArea("export_text", backup_text(state), rows=12,
                             style="width: 100%; box-sizing: border-box;")),
@@ -489,7 +527,13 @@ def backup(state: State, keep_message: bool = False) -> Page:
                             style="width: 100%; box-sizing: border-box;")),
         Div([CheckBox("replace_confirmed", False),
              Label("Replace my current collection", "replace_confirmed")]),
-        Button("Restore backup", restore),
+        Button("Restore pasted backup", restore),
+        Header("Or restore from a file", level=3),
+        Div(Label("Choose a saved .json or .txt backup", "backup_file")),
+        FileUpload("backup_file", accept=".json,.txt"),
+        Div([CheckBox("file_replace_confirmed", False),
+             Label("Replace my collection with this file", "file_replace_confirmed")]),
+        Button("Import backup file", restore_file),
     ])
 
 
@@ -503,8 +547,8 @@ def decode_backup(text: str) -> State:
     This parses data only: eval and executable backup code are never used.
     """
     data = json.loads(text)
-    if not isinstance(data, dict) or data.get("version") != 1:
-        raise ValueError("Use a version 1 wiki backup.")
+    if not isinstance(data, dict) or data.get("version") not in [1, 2]:
+        raise ValueError("Use a version 1 or 2 wiki backup.")
     title = data.get("wiki_title")
     if not isinstance(title, str) or not title.strip():
         raise ValueError("The backup needs a wiki name.")
@@ -536,6 +580,37 @@ def decode_backup(text: str) -> State:
             article_id, article_title, record["description"],
             record["category"].strip(), visits))
         result.next_id = max(result.next_id, article_id + 1)
+    # Version 1 backups have no images/theme; defaults preserve compatibility.
+    result.theme = data.get("theme", "Light")
+    if result.theme not in ["Light", "Dark", "Sepia"]:
+        raise ValueError("Unknown theme.")
+    images = data.get("images", [])
+    if not isinstance(images, list):
+        raise ValueError("Images must be a list.")
+    for record in images:
+        if not isinstance(record, dict):
+            raise ValueError("Invalid image record.")
+        image_id = record.get("image_id")
+        name = record.get("name")
+        url = record.get("data_url")
+        if type(image_id) is not int or image_id < 1 or find_image(result, image_id) is not None:
+            raise ValueError("Invalid or duplicate image ID.")
+        if not isinstance(name, str) or not name.strip() or not isinstance(url, str):
+            raise ValueError("Invalid image metadata.")
+        header, separator, encoded = url.partition(",")
+        if not separator or header not in ["data:image/png;base64", "data:image/jpeg;base64",
+                                          "data:image/gif;base64", "data:image/webp;base64"]:
+            raise ValueError("Unsupported image data.")
+        # Validate the actual bytes instead of trusting a backup's MIME label.
+        normalized = image_data_url(base64.b64decode(encoded, validate=True))
+        result.images.append(WikiImage(image_id, name.strip(), normalized))
+    for article, record in zip(result.articles, records):
+        image_id = record.get("image_id", 0)
+        if type(image_id) is not int or image_id < 0:
+            raise ValueError("Invalid article image ID.")
+        if image_id != 0 and find_image(result, image_id) is None:
+            raise ValueError("An article references an image missing from this backup.")
+        article.image_id = image_id
     return result
 
 
@@ -550,6 +625,8 @@ def restore(state: State, import_text: str, replace_confirmed: bool) -> Page:
     except (ValueError, RecursionError):
         state.message = "Invalid backup. Your current collection was kept."
         return backup(state, True)
+    state.images = replacement.images
+    state.theme = replacement.theme
     state.articles = replacement.articles
     state.wiki_title = replacement.wiki_title
     state.next_id = replacement.next_id
@@ -575,7 +652,269 @@ def help_page(state: State) -> Page:
         "Each browser tab has its own wiki. There are no accounts, shared "
         "database, or automatic permanent saves. Use Backup to copy your data "
         "into a text file, then restore it whenever you return.",
+        "Images: upload a picture to Images, then select it in a term's editor. "
+        "Each term can show one reusable image. Images are saved inside your backup.",
+        "Backup: use Copy all or Download backup file. To return later, choose your "
+        "backup file and check its replacement box before importing. Pasting still works.",
+        "Settings: select Light, Dark, or Sepia, then Apply theme. "
+        "Changing a theme keeps your collection intact.",
     ])
+
+
+def theme_css(theme: str) -> str:
+    """Apply trusted color palettes without changing Drafter's global theme.
+
+    Page CSS is regenerated on navigation, so it matches the State theme.
+    CSS variables keep the original controls/layout while recoloring them.
+    """
+    background, foreground, muted, accent = "#ffffff", "#202124", "#525866", "#3434a0"
+    if theme == "Dark":
+        background, foreground, muted, accent = "#191c24", "#f0f2f8", "#bbc2d3", "#b9c6ff"
+    elif theme == "Sepia":
+        background, foreground, muted, accent = "#faf2df", "#352a20", "#655746", "#624092"
+    return ("body {background:" + background + "; color:" + foreground + ";}"
+            "#wiki-shell {--muted:" + muted + "; color:" + foreground + ";}"
+            "#wiki-shell a {color:" + accent + ";}"
+            "#wiki-shell input, #wiki-shell textarea, #wiki-shell select {"
+            "background:" + background + "; color:" + foreground + "; border:1px solid "
+            + muted + "; border-radius:4px;}"
+            "#wiki-shell label {display:block;}"
+            "#wiki-shell [style*='color: #525866'] {color:var(--muted) !important;}"
+            "#wiki-shell button {cursor:pointer;}"
+            "#wiki-shell button:focus-visible, #wiki-shell a:focus-visible {outline:3px solid "
+            + accent + "; outline-offset:3px;}"
+            "#navigation-feedback {color:var(--muted); min-height:1.6em; font-size:0.9rem;}"
+            "#copy-feedback {min-height:1.6em;}")
+
+
+# The clipboard belongs to the browser rather than Python. Page(js=...) is
+# Drafter's supported way to attach this small browser-only enhancement.
+# Capture-phase delegation survives page replacement and prevents a copy click
+# from submitting form fields. User text is read from a textarea, never injected
+# into JavaScript. If clipboard permission fails, select/copy is tried and the
+# user receives a truthful result plus the download alternative.
+BROWSER_ACTIONS = """
+if (!window.wikiFeedbackBound) {
+    window.wikiFeedbackBound = true;
+    document.addEventListener('click', async function(event) {
+        const copy = event.target.closest('#copy-backup');
+        if (copy) {
+            event.preventDefault(); event.stopImmediatePropagation();
+            const text = document.getElementById('export_text');
+            const status = document.getElementById('copy-feedback');
+            if (!text || !status) return;
+            try {
+                if (!navigator.clipboard) throw new Error('Clipboard unavailable');
+                await navigator.clipboard.writeText(text.value);
+                status.textContent = 'Copied all backup text.';
+            } catch (error) {
+                text.focus(); text.select();
+                let copied = false;
+                try { copied = document.execCommand('copy'); } catch (ignored) {}
+                status.textContent = copied ? 'Copied all backup text.' :
+                    'Copy was blocked. Text is selected: press Ctrl+C (Cmd+C on Mac), or download the backup.';
+            }
+            return;
+        }
+        const navigation = event.target.closest('[data-nav]');
+        const status = document.getElementById('navigation-feedback');
+        if (navigation && status) status.textContent = 'Opening ' + navigation.textContent.trim() + '...';
+    }, true);
+}
+"""
+
+
+def find_image(state: State, image_id: int) -> WikiImage | None:
+    """Look up a shared library image by stable ID."""
+    for picture in state.images:
+        if picture.image_id == image_id:
+            return picture
+    return None
+
+
+def image_label(state: State, image_id: int) -> str:
+    """Return the unique dropdown label for an image or the empty choice."""
+    picture = find_image(state, image_id)
+    if picture is None:
+        return "No image"
+    return str(picture.image_id) + ": " + picture.name
+
+
+def image_options(state: State) -> list[str]:
+    """Build image choices; IDs distinguish images with identical names."""
+    options = ["No image"]
+    for picture in state.images:
+        options.append(image_label(state, picture.image_id))
+    return options
+
+
+def image_id_from_choice(state: State, choice: str) -> int:
+    """Resolve the exact dropdown label; -1 indicates a stale/invalid choice."""
+    if choice == "No image":
+        return 0
+    for picture in state.images:
+        if image_label(state, picture.image_id) == choice:
+            return picture.image_id
+    return -1
+
+
+def image_data_url(contents: bytes) -> str:
+    """Validate an upload and make a portable data URL for Image and backups.
+
+    Pillow is included with Drafter. BytesIO reads the explicitly uploaded
+    bytes in memory; verify checks that they contain a supported image.
+    Base64 converts bytes to JSON-safe text. Restrict each upload to 2 MiB and
+    20 million pixels, and exclude executable image formats such as SVG.
+    """
+    from PIL import Image as PillowImage
+    if not contents or len(contents) > 2 * 1024 * 1024:
+        raise ValueError("Choose an image no larger than 2 MB.")
+    try:
+        with PillowImage.open(io.BytesIO(contents)) as picture:
+            if picture.format not in ["PNG", "JPEG", "GIF", "WEBP"]:
+                raise ValueError("Choose a PNG, JPEG, GIF, or WebP image.")
+            if picture.width * picture.height > 20000000:
+                raise ValueError("Choose a smaller image (at most 20 million pixels).")
+            mime = "image/" + picture.format.lower()
+            picture.verify()
+    except (OSError, PillowImage.DecompressionBombError) as error:
+        raise ValueError("The file could not be read as a supported image.") from error
+    return "data:" + mime + ";base64," + base64.b64encode(contents).decode("ascii")
+
+
+@route
+def image_library(state: State, keep_message: bool = False) -> Page:
+    """Upload and preview reusable pictures without changing any article."""
+    if not keep_message:
+        state.message = ""
+    body = [
+        "Upload a picture here, then choose it from the image dropdown when creating or editing a term.",
+        "Images stay in this session until you save a backup. Each term can display one image.",
+        form_field("Image name / accessible description", "image_name",
+                   TextBox("image_name", "", placeholder="Example: Photo of our study group")),
+        Div(Label("Choose PNG, JPEG, GIF, or WebP (up to 2 MB)", "image_file")),
+        FileUpload("image_file", accept=".png,.jpg,.jpeg,.gif,.webp"),
+        Button("Add image to library", upload_image),
+    ]
+    for picture in state.images:
+        body.append(Div([Header(image_label(state, picture.image_id), level=3),
+                         Image(picture.data_url, alt=picture.name,
+                               style="max-width: 100%; max-height: 180px; object-fit: contain;")]))
+    if not state.images:
+        body.append("No images yet.")
+    return screen(state, "Image library", body)
+
+
+@route
+def upload_image(state: State, image_name: str, image_file: bytes) -> Page:
+    """Validate a selected upload and append it to the reusable image list."""
+    if not image_name.strip():
+        state.message = "Give the image a name or short description first."
+        return image_library(state, True)
+    try:
+        url = image_data_url(image_file)
+    except ValueError as error:
+        state.message = str(error)
+        return image_library(state, True)
+    next_id = 1
+    for picture in state.images:
+        next_id = max(next_id, picture.image_id + 1)
+    state.images.append(WikiImage(next_id, image_name.strip(), url))
+    state.message = "Image added. You can now select it in a term's editor. Back up to keep it."
+    return image_library(state, True)
+
+
+@route
+def apply_theme(state: State, theme_name: str) -> Page:
+    """Change only the appearance; reject unsupported palette names."""
+    if theme_name not in ["Light", "Dark", "Sepia"]:
+        state.message = "Choose Light, Dark, or Sepia."
+    else:
+        state.theme = theme_name
+        state.message = "Theme applied. Your next backup will include it."
+    return settings(state, True)
+
+
+@route
+def restore_file(state: State, backup_file: bytes, file_replace_confirmed: bool) -> Page:
+    """Read a chosen UTF-8 backup file through the existing atomic restore."""
+    if not file_replace_confirmed:
+        state.message = "Check the file replacement box before importing."
+        return backup(state, True)
+    if not backup_file:
+        state.message = "Choose a backup file first."
+        return backup(state, True)
+    try:
+        text = backup_file.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        state.message = "That file is not a UTF-8 text backup. Your collection was kept."
+        return backup(state, True)
+    return restore(state, text, True)
+
+
+def run_feedback_tests() -> None:
+    """Exercise new routes, image selection, backups, and legacy migration.
+
+    Clipboard success depends on browser permissions and must be checked in
+    a real browser; its Python-side control and script presence are tested.
+    """
+    from PIL import Image as PillowImage
+    output = io.BytesIO()
+    PillowImage.new("RGB", (2, 2), "blue").save(output, format="PNG")
+    image_bytes = output.getvalue()
+    state = initial_state()
+    assert "Image library" in str(image_library(state).content)
+    upload_image(state, "Blue square", image_bytes)
+    assert len(state.images) == 1
+    assert state.images[0].data_url.startswith("data:image/png;base64,")
+    upload_image(state, "Bad file", b"not an image")
+    assert len(state.images) == 1
+    upload_image(state, "", image_bytes)
+    assert len(state.images) == 1
+    upload_image(state, "Too large", b"x" * (2 * 1024 * 1024 + 1))
+    assert len(state.images) == 1
+    choice = image_label(state, 1)
+    save_article(state, "Photo term", "With [[Welcome]].", "Photos", 0, choice)
+    assert state.articles[-1].image_id == 1
+    assert "data:image/png;base64" in str(article_page(state, state.articles[-1]).content)
+    edit_article(state, 3)
+    assert choice in str(edit_article(state, 3).content)
+    apply_theme(state, "Dark")
+    assert state.theme == "Dark"
+    apply_theme(state, "Untrusted")
+    assert state.theme == "Dark"
+    payload = backup_text(state)
+    decoded = decode_backup(payload)
+    assert decoded.images == state.images and decoded.articles == state.articles
+    assert decoded.theme == "Dark"
+    restored = initial_state()
+    restore_file(restored, payload.encode("utf-8"), False)
+    assert restored.images == []
+    restore_file(restored, payload.encode("utf-8"), True)
+    assert restored.images == state.images and restored.theme == "Dark"
+    for invalid in [b"", b"not json", b"\xff"]:
+        restore_file(restored, invalid, True)
+        assert restored.images == state.images
+    legacy = json.loads(backup_text(initial_state()))
+    legacy["version"] = 1
+    del legacy["images"]
+    del legacy["theme"]
+    for article in legacy["articles"]:
+        del article["image_id"]
+    migrated = decode_backup(json.dumps(legacy))
+    assert migrated.images == [] and migrated.theme == "Light"
+    assert len(migrated.articles) == 2
+    invalid = json.loads(payload)
+    invalid["articles"][0]["image_id"] = 999
+    restore(restored, json.dumps(invalid), True)
+    assert restored.images == state.images and "Invalid backup" in restored.message
+    save_article(state, "Photo term", "Text only now.", "Photos", 3, "No image")
+    assert state.articles[-1].image_id == 0
+    page = backup(state)
+    assert "Copy all backup text" in str(page.content)
+    assert "Download backup file" in str(page.content)
+    assert "clipboard.writeText" in page.js
+    assert "flex-wrap" in str(index(state).content)
 
 
 def run_tests() -> None:
@@ -719,6 +1058,7 @@ set_site_information(
 )
 hide_debug_information()
 run_tests()
+run_feedback_tests()
 start_server(initial_state())
 
 
